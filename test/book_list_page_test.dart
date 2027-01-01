@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -70,13 +69,13 @@ void main() {
     expect(find.text('重试'), findsNothing);
   });
 
-  testWidgets('服务端 500 提示状态码，而且归到「服务端错误」这一类', (tester) async {
-    final api = MockApi(fault: MockFault.serverError, bundle: _FakeBundle(_fakeJson()));
+  testWidgets('404 归到「服务端错误」这一类，而且把状态码提示出来', (tester) async {
+    final api = MockApi(fault: MockFault.notFound, bundle: _FakeBundle(_fakeJson()));
 
     await tester.pumpWidget(MaterialApp(home: BookListPage(api: api)));
     await tester.pump(const Duration(milliseconds: 800));
 
     expect(find.text('服务端错误'), findsOneWidget);
-    expect(find.textContaining('500'), findsOneWidget);
+    expect(find.textContaining('404'), findsOneWidget);
   });
 }
