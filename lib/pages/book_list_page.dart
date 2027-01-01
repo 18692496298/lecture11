@@ -1,19 +1,24 @@
 import 'package:flutter/material.dart';
 
 import '../data/api_failure.dart';
+import '../data/book_repository.dart';
 import '../data/mock_api.dart';
 import '../models/book.dart';
 import '../models/book_page.dart';
 import '../widgets/book_tile.dart';
+import 'about_page.dart';
 
 /// 列表的界面状态。用枚举而不是几个 bool 拼，状态之间就不会出现
 /// 「既 loading 又 error」这种肉眼看不懂的组合。
 enum ListStatus { loading, empty, error, success }
 
-class BookListPage extends StatefulWidget {
-  const BookListPage({super.key, required this.api});
+/// 现在屏幕上这批数据是哪来的：缓存 / 网络 / 还没有
+enum DataSource { none, cache, network }
 
-  final MockApi api;
+class BookListPage extends StatefulWidget {
+  const BookListPage({super.key, required this.repository});
+
+  final BookRepository repository;
 
   @override
   State<BookListPage> createState() => _BookListPageState();
@@ -25,6 +30,11 @@ class _BookListPageState extends State<BookListPage> {
   ListStatus _status = ListStatus.loading;
   List<Book> _books = const <Book>[];
   ApiFailure? _failure;
+
+  DataSource _source = DataSource.none;
+
+  /// 这批数据的到手时间，标在「来自缓存 / 来自网络」后面
+  DateTime? _sourceAt;
 
   int _page = 0;
   int _total = 0;
@@ -40,11 +50,15 @@ class _BookListPageState extends State<BookListPage> {
   /// 那个修正也会通知监听器 —— 不挡一下的话一次触底能把剩下几页连着拉光。
   double _lastAppendPixels = 0;
 
+  /// 首屏那一轮请求只走一次。课上说的「请求风暴」就是在 build 里直接发请求，
+  /// 一帧发一次；这里把 Future 存在 state 里，谁要用就 await 同一个 Future。
+  Future<void>? _bootFuture;
+
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
-    _loadFirstPage();
+    _bootFuture = _bootLoad();
   }
 
   @override
@@ -53,6 +67,30 @@ class _BookListPageState extends State<BookListPage> {
       ..removeListener(_onScroll)
       ..dispose();
     super.dispose();
+  }
+
+  /// 冷启动的顺序：先拿缓存把界面撑起来（标「来自缓存」），
+  /// 再请求网络，成功了覆盖界面并写回缓存（标「来自网络」）。
+  Future<void> _bootLoad() async {
+    final cached = await widget.repository.readCache();
+    if (!mounted) {
+      return;
+    }
+    if (cached != null) {
+      setState(() {
+        _books = cached.items;
+        _page = 1;
+        _total = cached.items.length;
+        // 缓存只有首屏这一页，到底还有没有下一页得等网络回来才知道，
+        // 先别急着显示「没有更多了」
+        _hasMore = false;
+        _source = DataSource.cache;
+        _sourceAt = cached.savedAt;
+        _status = ListStatus.success;
+      });
+    }
+    // 后新：不管有没有缓存，都去请求一次第一页
+    await _loadFirstPage();
   }
 
   /// 触底就加载下一页。留 200 像素余量，别等真的滑到底才发请求
@@ -70,40 +108,62 @@ class _BookListPageState extends State<BookListPage> {
     }
   }
 
-  /// 首次进入 / 错误页点重试：整页回到 loading
+  /// 请求第一页：缓存兜住界面时不要整页转圈，直接静默替换
   Future<void> _loadFirstPage() async {
-    setState(() {
-      _status = ListStatus.loading;
-      _failure = null;
-      _moreFailure = null;
-    });
-
-    try {
-      final first = await widget.api.fetchPage(1);
-      if (!mounted) {
-        return;
-      }
-      setState(() => _applyFirstPage(first));
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
+    if (_books.isEmpty) {
       setState(() {
-        _failure = ApiFailure.from(error);
-        _status = ListStatus.error;
+        _status = ListStatus.loading;
+        _failure = null;
       });
+    } else {
+      setState(() => _moreFailure = null);
     }
-  }
 
-  /// 下拉刷新：不整页转圈，拿到新数据直接替换
-  Future<void> _refresh() async {
     try {
-      final first = await widget.api.fetchPage(1);
+      final first = await widget.repository.fetchPage(1);
       if (!mounted) {
         return;
       }
       setState(() {
         _applyFirstPage(first);
+        _source = DataSource.network;
+        _sourceAt = DateTime.now();
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      final failure = ApiFailure.from(error);
+      if (_books.isNotEmpty) {
+        // 界面已经被缓存撑着了，这时候失败只提示一句，别把好好的列表清空
+        setState(() => _moreFailure = failure);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('更新失败 · ${failure.label}，现在显示的是本地缓存'),
+          ),
+        );
+      } else {
+        setState(() {
+          _failure = failure;
+          _status = ListStatus.error;
+        });
+      }
+    }
+  }
+
+  /// 下拉刷新：不整页转圈，拿到新数据直接替换
+  Future<void> _refresh() async {
+    // 冷启动那一轮要是还没结束，就先等它，不然等于同一页发两次请求
+    await _bootFuture;
+    try {
+      final first = await widget.repository.fetchPage(1);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _applyFirstPage(first);
+        _source = DataSource.network;
+        _sourceAt = DateTime.now();
         _moreFailure = null;
       });
     } catch (error) {
@@ -140,7 +200,7 @@ class _BookListPageState extends State<BookListPage> {
     });
 
     try {
-      final next = await widget.api.fetchPage(_page + 1);
+      final next = await widget.repository.fetchPage(_page + 1);
       if (!mounted) {
         return;
       }
@@ -167,7 +227,7 @@ class _BookListPageState extends State<BookListPage> {
 
   /// 右上角那个调试菜单：答辩时切一下就能演三态
   void _pickFault(MockFault fault) {
-    setState(() => widget.api.fault = fault);
+    setState(() => widget.repository.api.fault = fault);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('模拟模式：${fault.label}，点右上角刷新重试'),
@@ -176,27 +236,27 @@ class _BookListPageState extends State<BookListPage> {
     );
   }
 
+  /// 标题下面那行条数。缓存状态时说明白「这是缓存」，别让人以为是最新的
+  String? get _countText {
+    if (_status != ListStatus.success) {
+      return null;
+    }
+    if (_source == DataSource.cache) {
+      return '缓存 ${_books.length} 条，正在获取最新…';
+    }
+    return '已加载 ${_books.length} / 共 $_total 条';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('课堂图书列表'),
-            // 条数放在标题底下，滚到哪都看得见，翻页有没有真的接上就一目了然
-            if (_status == ListStatus.success)
-              Text(
-                '已加载 ${_books.length} / 共 $_total 条',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-          ],
-        ),
+        title: const Text('课堂图书列表'),
         actions: [
           PopupMenuButton<MockFault>(
             tooltip: '模拟故障（演示用）',
             icon: const Icon(Icons.bug_report_outlined),
-            initialValue: widget.api.fault,
+            initialValue: widget.repository.api.fault,
             onSelected: _pickFault,
             itemBuilder: (context) => [
               for (final fault in MockFault.values)
@@ -208,9 +268,41 @@ class _BookListPageState extends State<BookListPage> {
             onPressed: _loadFirstPage,
             icon: const Icon(Icons.refresh),
           ),
+          IconButton(
+            tooltip: '关于',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (context) => const AboutPage()),
+            ),
+            icon: const Icon(Icons.info_outline),
+          ),
         ],
+        // 数据来源 + 条数，固定贴在标题下面，滚到哪都看得见
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(34),
+          child: _buildInfoBar(),
+        ),
       ),
       body: _buildBody(),
+    );
+  }
+
+  Widget _buildInfoBar() {
+    final theme = Theme.of(context);
+    final count = _countText;
+    return SizedBox(
+      height: 34,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            if (_source != DataSource.none)
+              _SourceBadge(source: _source, at: _sourceAt),
+            const Spacer(),
+            if (count != null)
+              Text(count, style: theme.textTheme.labelSmall),
+          ],
+        ),
+      ),
     );
   }
 
@@ -254,6 +346,18 @@ class _BookListPageState extends State<BookListPage> {
   /// 列表底部那一行：分页的哨兵
   Widget _buildFooter() {
     final theme = Theme.of(context);
+
+    if (_source == DataSource.cache) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: Text(
+            '以上是本地缓存，最新数据正在路上…',
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
+          ),
+        ),
+      );
+    }
 
     if (_loadingMore) {
       return Padding(
@@ -313,6 +417,57 @@ class _BookListPageState extends State<BookListPage> {
           '上拉加载更多（第 ${_page + 1} 页）',
           style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
         ),
+      ),
+    );
+  }
+}
+
+/// 「来自缓存 / 来自网络」那个小标签
+class _SourceBadge extends StatelessWidget {
+  const _SourceBadge({required this.source, required this.at});
+
+  final DataSource source;
+  final DateTime? at;
+
+  String _timeText() {
+    final time = at;
+    if (time == null) {
+      return '';
+    }
+    final h = time.hour.toString().padLeft(2, '0');
+    final m = time.minute.toString().padLeft(2, '0');
+    final s = time.second.toString().padLeft(2, '0');
+    return ' · $h:$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final fromCache = source == DataSource.cache;
+    final label = fromCache ? '来自缓存' : '来自网络';
+    final color = fromCache ? theme.colorScheme.tertiary : theme.colorScheme.primary;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            fromCache ? Icons.sd_storage_outlined : Icons.cloud_done_outlined,
+            size: 14,
+            color: color,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            '$label${_timeText()}',
+            style: theme.textTheme.labelSmall?.copyWith(color: color),
+          ),
+        ],
       ),
     );
   }

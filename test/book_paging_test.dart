@@ -3,8 +3,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lecture11/data/book_cache.dart';
+import 'package:lecture11/data/book_repository.dart';
 import 'package:lecture11/data/mock_api.dart';
 import 'package:lecture11/pages/book_list_page.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 和页面用例一样，塞一份假数据集进 MockApi，条数自己定
 class _FakeBundle extends CachingAssetBundle {
@@ -25,6 +28,14 @@ String _fakeJson({int count = 24}) {
           '"year":2020,"rating":8.0,"brief":"第$i 条的简介"}',
   ];
   return '{"items":[${items.join(',')}]}';
+}
+
+Widget _app(MockApi api) {
+  return MaterialApp(
+    home: BookListPage(
+      repository: BookRepository(api: api, cache: BookCache()),
+    ),
+  );
 }
 
 /// 直接挪滚动位置，比模拟手指拖动稳：
@@ -49,9 +60,13 @@ Future<void> _waitRequest(WidgetTester tester) async {
 }
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+  });
+
   testWidgets('触底加载下一页：条数从 10 追加到 20，最后一页出「没有更多了」', (tester) async {
     final api = MockApi(bundle: _FakeBundle(_fakeJson(count: 24)));
-    await tester.pumpWidget(MaterialApp(home: BookListPage(api: api)));
+    await tester.pumpWidget(_app(api));
     await _waitRequest(tester);
 
     expect(find.text('已加载 10 / 共 24 条'), findsOneWidget);
@@ -73,7 +88,7 @@ void main() {
 
   testWidgets('下拉刷新：回到第一页，多余的条数不会留着', (tester) async {
     final api = MockApi(bundle: _FakeBundle(_fakeJson(count: 24)));
-    await tester.pumpWidget(MaterialApp(home: BookListPage(api: api)));
+    await tester.pumpWidget(_app(api));
     await _waitRequest(tester);
 
     await _jumpToBottom(tester);
@@ -94,7 +109,7 @@ void main() {
 
   testWidgets('第 2 页 500：底部报错，已经拿到的 10 条不丢', (tester) async {
     final api = MockApi(bundle: _FakeBundle(_fakeJson(count: 24)));
-    await tester.pumpWidget(MaterialApp(home: BookListPage(api: api)));
+    await tester.pumpWidget(_app(api));
     await _waitRequest(tester);
     expect(find.text('已加载 10 / 共 24 条'), findsOneWidget);
 
